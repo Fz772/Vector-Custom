@@ -1,6 +1,8 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <lsplt.hpp>
@@ -21,7 +23,90 @@
 
 namespace {
 const std::string_view kParamToRemove = "--inline-max-code-units=0";
-std::string g_binary_path = getenv("DEX2OAT_CMD");  // The original binary path
+std::string g_binary_path = []() {
+    const char* env = getenv("DEX2OAT_CMD");  // The original binary path
+    return env ? std::string(env) : std::string{};
+}();
+
+void* ResolveArtSymbol(const char* sym) {
+    if (void* fn = dlsym(RTLD_DEFAULT, sym)) {
+        return fn;
+    }
+    static void* art_handle = dlopen("libart.so", RTLD_NOLOAD | RTLD_NOW);
+    return art_handle ? dlsym(art_handle, sym) : nullptr;
+}
+
+bool IsKnownOatKeyPrefix(const uint8_t* p, size_t avail) {
+    static constexpr std::array<std::string_view, 12> kKnownKeys{
+        "apex-versions",     "bootclasspath",         "bootclasspath-checksums",
+        "classpath",         "compilation-reason",    "compiler-filter",
+        "concurrent-copying","debuggable",            "dex2oat-cmdline",
+        "image-location",    "native-debuggable",     "requires-image",
+    };
+    return std::any_of(kKnownKeys.begin(), kKnownKeys.end(), [p, avail](std::string_view k) {
+        return avail > k.size() && std::memcmp(p, k.data(), k.size()) == 0 && p[k.size()] == '\0';
+    });
+}
+
+uint8_t* ResolveKeyValueStore(void* header) {
+    if (!header) return nullptr;
+    auto* const base = reinterpret_cast<uint8_t*>(header);
+
+    using GetKvsFn = const uint8_t* (*)(const void*);
+    static auto get_kvs =
+        reinterpret_cast<GetKvsFn>(ResolveArtSymbol("_ZNK3art9OatHeader16GetKeyValueStoreEv"));
+    if (get_kvs) {
+        if (const uint8_t* store = get_kvs(header)) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOGI("Resolved KeyValueStore via libart GetKeyValueStore (offset +0x%zx)",
+                     static_cast<size_t>(store - base));
+            }
+            return const_cast<uint8_t*>(store);
+        }
+    }
+
+    using GetHeaderSizeFn = size_t (*)(const void*);
+    using GetKvsSizeFn = uint32_t (*)(const void*);
+    static auto get_hdr_sz =
+        reinterpret_cast<GetHeaderSizeFn>(ResolveArtSymbol("_ZNK3art9OatHeader13GetHeaderSizeEv"));
+    static auto get_kvs_sz = reinterpret_cast<GetKvsSizeFn>(
+        ResolveArtSymbol("_ZNK3art9OatHeader20GetKeyValueStoreSizeEv"));
+    if (get_hdr_sz && get_kvs_sz) {
+        const size_t header_size = get_hdr_sz(header);
+        const uint32_t kvs_size = get_kvs_sz(header);
+        if (header_size > kvs_size) {
+            const size_t off = header_size - kvs_size;
+            if (off >= 0x38 && off <= 0x100) {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    LOGI("Resolved KeyValueStore via libart HeaderSize (offset +0x%zx)", off);
+                }
+                return base + off;
+            }
+        }
+    }
+
+    if (std::memcmp(header, "oat\n", 4) == 0) {
+        for (size_t off = 0x38; off <= 0x80; off += 4) {
+            uint32_t sz = 0;
+            std::memcpy(&sz, base + off - sizeof(uint32_t), sizeof(sz));
+            if (sz >= 16 && sz <= 65536 && IsKnownOatKeyPrefix(base + off, sz)) {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    LOGI("Resolved KeyValueStore via header key scan (offset +0x%zx)", off);
+                }
+                return base + off;
+            }
+        }
+    }
+
+    auto* oat_header = reinterpret_cast<art::OatHeader*>(header);
+    return const_cast<uint8_t*>(oat_header->getKeyValueStore());
+}
 }  // namespace
 
 /**
@@ -132,8 +217,8 @@ bool SpoofKeyValueStore(uint8_t* store) {
             LOGI("Spoofing cmdline: Original size %zu -> New size %zu", value.length(),
                  cleaned_cmd.length());
 
-            // We can overwrite in-place if the padding is enabled
-            if (has_padding) {
+            // We can overwrite in-place if the padding is enabled and it fits
+            if (has_padding && cleaned_cmd.length() <= value.length()) {
                 LOGI("In-place spoofing dex2oat-cmdline (padding detected)");
 
                 // Zero out the entire original value range to be safe
@@ -156,7 +241,7 @@ bool SpoofKeyValueStore(uint8_t* store) {
 
         ptr = value_end + 1;
         if (has_padding) {
-            while (*ptr == '\0') {
+            while (ptr < store_end && *ptr == '\0') {
                 ptr++;
             }
         }
@@ -186,8 +271,7 @@ DCL_HOOK_FUNC(uint8_t*, _ZNK3art9OatHeader16GetKeyValueStoreEv, void* header) {
 
 // For Android version 16+ : Intercept during checksum calculation
 DCL_HOOK_FUNC(void, _ZNK3art9OatHeader15ComputeChecksumEPj, void* header, uint32_t* checksum) {
-    auto* oat_header = reinterpret_cast<art::OatHeader*>(header);
-    uint8_t* const store = const_cast<uint8_t*>(oat_header->getKeyValueStore());
+    uint8_t* const store = ResolveKeyValueStore(header);
 
     SpoofKeyValueStore(store);
 
