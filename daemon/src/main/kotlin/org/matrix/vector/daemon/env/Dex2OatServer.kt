@@ -39,6 +39,13 @@ object Dex2OatServer {
   var compatibility = DEX2OAT_OK
     private set
 
+  private external fun unmountStaleNative(
+      r32: String?,
+      d32: String?,
+      r64: String?,
+      d64: String?
+  )
+
   private external fun doMountNative(
       enabled: Boolean,
       r32: String?,
@@ -121,22 +128,71 @@ object Dex2OatServer {
     }
   }
 
-  init {
-    // Android 10 vs 11+ path differences
-    if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
-      checkAndAddDex2Oat("/apex/com.android.runtime/bin/dex2oat")
-      checkAndAddDex2Oat("/apex/com.android.runtime/bin/dex2oatd")
-      checkAndAddDex2Oat("/apex/com.android.runtime/bin/dex2oat64")
-      checkAndAddDex2Oat("/apex/com.android.runtime/bin/dex2oatd64")
-    } else {
-      checkAndAddDex2Oat("/apex/com.android.art/bin/dex2oat32")
-      checkAndAddDex2Oat("/apex/com.android.art/bin/dex2oatd32")
-      checkAndAddDex2Oat("/apex/com.android.art/bin/dex2oat64")
-      checkAndAddDex2Oat("/apex/com.android.art/bin/dex2oatd64")
+  private val candidatePaths: List<String> =
+      if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+        listOf(
+            "/apex/com.android.runtime/bin/dex2oat",
+            "/apex/com.android.runtime/bin/dex2oatd",
+            "/apex/com.android.runtime/bin/dex2oat64",
+            "/apex/com.android.runtime/bin/dex2oatd64",
+        )
+      } else {
+        listOf(
+            "/apex/com.android.art/bin/dex2oat32",
+            "/apex/com.android.art/bin/dex2oatd32",
+            "/apex/com.android.art/bin/dex2oat64",
+            "/apex/com.android.art/bin/dex2oatd64",
+        )
+      }
+
+  private fun closeStockFds() {
+    for (i in 0 until 4) {
+      fdArray[i]?.let { runCatching { Os.close(it) } }
+      fdArray[i] = null
+      dex2oatArray[i] = null
+    }
+  }
+
+  private fun isWrapperFile(fd: FileDescriptor, is64Bit: Boolean): Boolean {
+    val wrapperPath = if (is64Bit) WRAPPER64 else WRAPPER32
+    return runCatching {
+          val wStat = Os.stat(wrapperPath)
+          val fStat = Os.fstat(fd)
+          fStat.st_dev == wStat.st_dev && fStat.st_ino == wStat.st_ino
+        }
+        .getOrDefault(false)
+  }
+
+  private fun prepareStockBinaries(): Boolean {
+    closeStockFds()
+
+    // Detach any stale wrapper bind-mounts left behind by a prior daemon or soft reboot before
+    // opening the real ART dex2oat binaries.
+    unmountStaleNative(
+        candidatePaths.getOrNull(0),
+        candidatePaths.getOrNull(1),
+        candidatePaths.getOrNull(2),
+        candidatePaths.getOrNull(3),
+    )
+
+    candidatePaths.forEach(::checkAndAddDex2Oat)
+
+    if (fdArray[4] == null) {
+      openDex2oat(4, "/data/adb/modules/zygisk_vector/bin/liboat_hook32.so")
+    }
+    if (fdArray[5] == null) {
+      openDex2oat(5, "/data/adb/modules/zygisk_vector/bin/liboat_hook64.so")
     }
 
-    openDex2oat(4, "/data/adb/modules/zygisk_vector/bin/liboat_hook32.so")
-    openDex2oat(5, "/data/adb/modules/zygisk_vector/bin/liboat_hook64.so")
+    for (i in 0 until 4) {
+      val fd = fdArray[i] ?: continue
+      if (isWrapperFile(fd, i >= 2)) {
+        Log.e(TAG, "Refusing wrapper FD for ${dex2oatArray[i]} (stale bind-mount persisted)")
+        closeStockFds()
+        return false
+      }
+    }
+    return true
   }
 
   private fun hasSePolicyErrors(): Boolean {
@@ -180,8 +236,14 @@ object Dex2OatServer {
                 }
 
             if (index != -1 && dex2oatArray[index] == null) {
+              val opened = Os.open(path, OsConstants.O_RDONLY, 0)
+              if (isWrapperFile(opened, is64Bit)) {
+                Os.close(opened)
+                Log.e(TAG, "Skipping $path because it resolves to Vector wrapper")
+                return
+              }
               dex2oatArray[index] = path
-              fdArray[index] = Os.open(path, OsConstants.O_RDONLY, 0)
+              fdArray[index] = opened
               Log.i(TAG, "Detected $path -> Assigned Index $index")
             }
           }
@@ -210,6 +272,12 @@ object Dex2OatServer {
   }
 
   fun start() {
+    if (!prepareStockBinaries()) {
+      doMount(false)
+      compatibility = DEX2OAT_MOUNT_FAILED
+      return
+    }
+
     if (notMounted()) {
       doMount(true)
       if (notMounted()) {
