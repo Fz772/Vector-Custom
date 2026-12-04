@@ -247,11 +247,11 @@ object ConfigCache {
             apkPath == oldModule.apkPath &&
             File(appInfo.sourceDir).parent == File(apkPath).parent) {
 
-          // -1 is what `getModulesForSystemServer` leaves behind when it could not stat the
-          // module's data directory before the package manager existed. This is the first point at
-          // which the real answer is available, so both halves of it are filled in — the appId as
-          // well as the ApplicationInfo, which is what identifies the module to itself.
-          if (oldModule.appId == -1) {
+          // Refresh PM-backed metadata when `getModulesForSystemServer` initialized the entry
+          // before PackageManager existed: it could miss `appId` (left at -1) or leave
+          // `applicationInfo.nativeLibraryDir` unset from raw PackageParser output.
+          if (oldModule.appId == -1 ||
+              oldModule.applicationInfo?.nativeLibraryDir.isNullOrEmpty()) {
             oldModule.applicationInfo = appInfo
             oldModule.appId = appInfo.uid % PER_USER_RANGE
           }

@@ -1,6 +1,8 @@
 package org.matrix.vector.impl.utils
 
+import android.content.pm.ApplicationInfo
 import android.os.Build
+import android.os.Process
 import android.os.SharedMemory
 import android.system.ErrnoException
 import android.system.Os
@@ -165,9 +167,49 @@ class VectorModuleClassLoader : ByteBufferDexClassLoader {
         }
         private val SYSTEM_NATIVE_LIBRARY_DIRS = splitPaths(System.getProperty("java.library.path"))
 
+        /**
+         * Builds the native library search path for a module class loader.
+         *
+         * In `system_server`, `/data/app` is `apk_data_file` which that domain may read and map but
+         * never execute, so only the daemon-staged directory (`stagedNativeLibraryDir`, labelled
+         * `xposed_data`) can execute before the `<apk>!/lib/<abi>` fallback. In ordinary app
+         * processes, include the module's PackageManager-extracted [ApplicationInfo.nativeLibraryDir]
+         * (needed when APK `.so` entries are compressed rather than `STORED`), any staged directory,
+         * and base/split APK `!/lib/<abi>` candidates.
+         */
+        @JvmStatic
+        fun buildLibrarySearchPath(
+            apkPath: String,
+            stagedNativeLibraryDir: String?,
+            applicationInfo: ApplicationInfo?,
+            isSystemServer: Boolean,
+        ): String {
+            val candidates = linkedSetOf<String>()
+            if (!isSystemServer) {
+                applicationInfo?.nativeLibraryDir?.takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+            }
+            stagedNativeLibraryDir?.takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+
+            val abis =
+                if (Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS
+            for (abi in abis) {
+                candidates.add("$apkPath${ZIP_SEPARATOR}lib/$abi")
+            }
+            if (!isSystemServer) {
+                applicationInfo?.splitSourceDirs?.forEach { splitApk ->
+                    if (!splitApk.isNullOrEmpty()) {
+                        for (abi in abis) {
+                            candidates.add("$splitApk${ZIP_SEPARATOR}lib/$abi")
+                        }
+                    }
+                }
+            }
+            return candidates.joinToString(File.pathSeparator)
+        }
+
         private fun splitPaths(searchPath: String?): List<File> {
             if (searchPath.isNullOrEmpty()) return emptyList()
-            return searchPath.split(File.pathSeparator).map { File(it) }
+            return searchPath.split(File.pathSeparator).filter { it.isNotEmpty() }.map { File(it) }
         }
 
         /**

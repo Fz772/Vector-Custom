@@ -24,10 +24,9 @@ import org.matrix.vector.impl.core.VectorServiceClient;
 import org.matrix.vector.impl.utils.VectorModuleClassLoader;
 import org.matrix.vector.nativebridge.NativeAPI;
 import org.matrix.vector.nativebridge.ResourcesHook;
-import org.matrix.vector.ipc.ModuleCode;
+import org.matrix.vector.ipc.LoadedModule;
 import org.matrix.vector.util.Log;
 
-import java.io.File;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -208,9 +207,8 @@ public final class XposedInit {
         moduleList.forEach(module -> {
             var apk = module.apkPath;
             var name = module.packageName;
-            var file = module.code;
             loadedModules.put(name, Optional.of(apk)); // temporarily add it for XSharedPreference
-            if (!loadModule(name, apk, file)) {
+            if (!loadModule(module)) {
                 loadedModules.remove(name);
             }
         });
@@ -287,22 +285,14 @@ public final class XposedInit {
      * Load a module from an APK by calling the init(String) method for all classes defined
      * in <code>assets/xposed_init</code>.
      */
-    private static boolean loadModule(String name, String apk, ModuleCode file) {
+    private static boolean loadModule(LoadedModule module) {
+        var name = module.packageName;
+        var apk = module.apkPath;
+        var file = module.code;
         Log.v(TAG, "Loading legacy module " + name + " from " + apk);
 
-        var sb = new StringBuilder();
-        // In system_server the in-APK entries below can only ever be refused: /data/app is
-        // apk_data_file, which that domain may read and map but never execute. The daemon stages a
-        // copy under a label we own for exactly this reason, and it has to come first, because
-        // findLibrary answers with the first candidate it can open.
-        if (startsSystemServer && file.nativeLibraryDir != null) {
-            sb.append(file.nativeLibraryDir).append(File.pathSeparator);
-        }
-        var abis = Process.is64Bit() ? Build.SUPPORTED_64_BIT_ABIS : Build.SUPPORTED_32_BIT_ABIS;
-        for (String abi : abis) {
-            sb.append(apk).append("!/lib/").append(abi).append(File.pathSeparator);
-        }
-        var librarySearchPath = sb.toString();
+        var librarySearchPath = VectorModuleClassLoader.buildLibrarySearchPath(
+                apk, file.nativeLibraryDir, module.applicationInfo, startsSystemServer);
 
         var initLoader = XposedInit.class.getClassLoader();
         var mcl = VectorModuleClassLoader.loadApk(apk, file.preLoadedDexes, librarySearchPath, initLoader);

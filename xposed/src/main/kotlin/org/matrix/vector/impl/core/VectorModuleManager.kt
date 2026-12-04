@@ -1,8 +1,6 @@
 package org.matrix.vector.impl.core
 
-import android.os.Build
 import android.os.Bundle
-import android.os.Process
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedInterface.ExceptionMode
 import io.github.libxposed.api.XposedModule
@@ -10,7 +8,6 @@ import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.service.IXposedService
-import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
@@ -98,23 +95,13 @@ object VectorModuleManager {
             Log.d(TAG, "Loading module ${module.packageName}")
 
             // Construct the native library search path
-            val librarySearchPath = buildString {
-                // In system_server the in-APK entries below can only ever be refused: /data/app is
-                // apk_data_file, which that domain may read and map but never execute. The daemon
-                // stages a copy under a label we own for exactly this reason, and it has to come
-                // first, because findLibrary answers with the first candidate it can open.
-                if (isSystemServer) {
-                    module.code.nativeLibraryDir?.let {
-                        append(it).append(File.pathSeparator)
-                    }
-                }
-                val abis =
-                    if (Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS
-                    else Build.SUPPORTED_32_BIT_ABIS
-                for (abi in abis) {
-                    append(module.apkPath).append("!/lib/").append(abi).append(File.pathSeparator)
-                }
-            }
+            val librarySearchPath =
+                VectorModuleClassLoader.buildLibrarySearchPath(
+                    module.apkPath,
+                    module.code.nativeLibraryDir,
+                    module.applicationInfo,
+                    isSystemServer,
+                )
 
             // Create the isolated ClassLoader for the module
             val initLoader = XposedModule::class.java.classLoader
